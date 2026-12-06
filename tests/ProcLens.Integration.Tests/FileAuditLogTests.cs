@@ -31,6 +31,37 @@ public class FileAuditLogTests : IDisposable
         log.Verify().Ok.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(7)]
+    [InlineData(500)]
+    public async Task ReadLast_returns_the_same_newest_records_as_reading_everything(int count)
+    {
+        var log = new FileAuditLog(LogPath);
+        // Long records (over 64 KiB each) force lines to span several backward-read blocks.
+        for (var i = 0; i < 6; i++) await log.AppendAsync(Record("op" + i) with { Authorization = new AuditAuthorization(true, "owner", new string('x', 70_000 + i)) });
+        for (var i = 6; i < 12; i++) await log.AppendAsync(Record("op" + i));
+
+        var all = log.ReadAll();
+        log.ReadLast(count).Select(r => r.Hash).Should().Equal(all.TakeLast(count).Select(r => r.Hash));
+    }
+
+    [Fact]
+    public async Task ReadLast_ignores_blank_lines_and_a_missing_final_newline()
+    {
+        var log = new FileAuditLog(LogPath);
+        await log.AppendAsync(Record("a"));
+        await log.AppendAsync(Record("b"));
+        var text = File.ReadAllText(LogPath).TrimEnd('\n');
+        File.WriteAllText(LogPath, "\n\n" + text.Replace("\n", "\n\n"));   // blank lines everywhere, no trailing newline
+
+        log.ReadLast(10).Select(r => r.Operation).Should().Equal("a", "b");
+        log.ReadLast(1).Select(r => r.Operation).Should().Equal("b");
+        new FileAuditLog(Path.Combine(_dir, "missing.jsonl")).ReadLast(5).Should().BeEmpty();
+    }
+
     [Fact]
     public async Task A_new_instance_continues_the_existing_chain()
     {

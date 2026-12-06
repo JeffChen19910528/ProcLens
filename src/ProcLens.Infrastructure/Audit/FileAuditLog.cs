@@ -37,17 +37,63 @@ public sealed class FileAuditLog(string path) : IAuditLog
     public IReadOnlyList<AuditRecord> ReadAll() =>
         ReadLines().Select(AuditChain.Parse).Where(r => r is not null).Select(r => r!).ToList();
 
-    /// <summary>The newest <paramref name="count"/> records. Memory use does not depend on the size of the log.</summary>
+    /// <summary>
+    /// The newest <paramref name="count"/> records, oldest first. The file is read backwards from its end in blocks, so
+    /// the cost depends on <paramref name="count"/> and not on the size of the log (it used to scan every line).
+    /// </summary>
     public IReadOnlyList<AuditRecord> ReadLast(int count)
     {
-        var tail = new Queue<string>(Math.Max(1, count));
-        foreach (var line in ReadLines())
+        if (count <= 0 || !File.Exists(Path)) return [];
+
+        using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None);
+        var lines = new List<string>(Math.Min(count, 1024));
+        var block = new byte[BlockBytes];
+        var carry = new List<byte[]>();          // pieces of a line that started in an earlier (higher-offset) block
+        var position = stream.Length;
+
+        while (position > 0 && lines.Count < count)
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            if (tail.Count == count) tail.Dequeue();
-            tail.Enqueue(line);
+            var size = (int)Math.Min(BlockBytes, position);
+            position -= size;
+            stream.Seek(position, SeekOrigin.Begin);
+            stream.ReadExactly(block, 0, size);
+
+            var end = size;
+            for (var i = size - 1; i >= 0 && lines.Count < count; i--)
+            {
+                if (block[i] != (byte)'\n') continue;
+                AddLine(lines, carry, block, i + 1, end);
+                end = i;
+            }
+            if (lines.Count < count && end > 0) carry.Add(block.AsSpan(0, end).ToArray());
         }
-        return tail.Select(AuditChain.Parse).Where(r => r is not null).Select(r => r!).ToList();
+        if (lines.Count < count && carry.Count > 0) AddLine(lines, carry, [], 0, 0);   // the first line of the file
+
+        lines.Reverse();
+        return lines.Select(AuditChain.Parse).Where(r => r is not null).Select(r => r!).ToList();
+    }
+
+    private const int BlockBytes = 64 * 1024;
+
+    /// <summary>Joins the bytes of one line (the piece in <paramref name="block"/> plus anything carried over) and keeps it unless blank.</summary>
+    private static void AddLine(List<string> lines, List<byte[]> carry, byte[] block, int start, int end)
+    {
+        var length = end - start;
+        foreach (var piece in carry) length += piece.Length;
+
+        string text;
+        if (carry.Count == 0) text = Encoding.UTF8.GetString(block, start, length);
+        else
+        {
+            var joined = new byte[length];
+            var at = 0;
+            Buffer.BlockCopy(block, start, joined, at, end - start);
+            at += end - start;
+            for (var i = carry.Count - 1; i >= 0; i--) { Buffer.BlockCopy(carry[i], 0, joined, at, carry[i].Length); at += carry[i].Length; }  // carried pieces were collected last-to-first
+            text = Encoding.UTF8.GetString(joined);
+            carry.Clear();
+        }
+        if (!string.IsNullOrWhiteSpace(text)) lines.Add(text);
     }
 
     public AuditVerification Verify(string? anchor = null) => AuditChain.Verify(ReadLines(), anchor);

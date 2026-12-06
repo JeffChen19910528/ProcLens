@@ -82,12 +82,14 @@ public static class RetentionPlanner
     public static IReadOnlyList<RetentionCandidate> Plan(IReadOnlyCollection<ManagedDump> dumps, RetentionPolicy policy, DateTimeOffset now)
     {
         var newestFirst = dumps.OrderByDescending(d => d.Metadata.CreationTime).ToList();
-        var reasons = new Dictionary<ManagedDump, string>();
+        // Reference identity: the default record equality would hash every metadata field on each lookup.
+        var reasons = new Dictionary<ManagedDump, string>(ReferenceEqualityComparer.Instance);
 
+        var maxAge = TimeSpan.FromDays(policy.MaxAgeDays);
         foreach (var dump in newestFirst)
         {
             var age = now - dump.Metadata.CreationTime;
-            if (age > TimeSpan.FromDays(policy.MaxAgeDays))
+            if (age > maxAge)
                 reasons[dump] = $"older than {policy.MaxAgeDays} day(s) (created {dump.Metadata.CreationTime:yyyy-MM-dd})";
         }
 

@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Text.RegularExpressions;
 using ProcLens.Application.Abstractions;
 using ProcLens.Application.Audit;
@@ -72,13 +73,14 @@ public sealed partial class DumpRetentionService(
             return Problem(auditProblem);
 
         var skipped = new List<string>();
-        var managed = Scan(full, skipped);
+        var files = ListFiles(full);
+        var managed = Scan(files, skipped);
         var now = _time.GetUtcNow();
         var candidates = RetentionPlanner.Plan(managed, policy, now);
 
         var items = candidates.Select(c => new PlannedRemoval(
             c.Dump.DumpPath, c.Dump.SidecarPath, c.Reason, c.Dump.Bytes, c.Dump.Metadata, DumpCipher.IsEncrypted(c.Dump.DumpPath))).ToList();
-        items.AddRange(FindAbandonedPlaintext(full, now, skipped));
+        items.AddRange(FindAbandonedPlaintext(files, now, skipped));
 
         var warnings = new List<string>();
         var results = new List<RetentionItem>();
@@ -99,59 +101,82 @@ public sealed partial class DumpRetentionService(
         return new RetentionReport(full, !delete, managed.Count - candidates.Count, results, skipped, warnings);
     }
 
-    private static List<ManagedDump> Scan(string directory, List<string> skipped)
+    /// <summary>What one directory entry tells us without touching the file again (size, attributes, write time).</summary>
+    private readonly record struct Entry(string Path, string Name, long Length, FileAttributes Attributes, DateTime LastWriteUtc)
+    {
+        public bool IsLink => (Attributes & FileAttributes.ReparsePoint) != 0;
+    }
+
+    /// <summary>
+    /// One pass over the directory. The enumeration already carries length, attributes and write time, so no
+    /// per-file stat call is needed afterwards (the earlier version made about 8 system calls per dump).
+    /// </summary>
+    private static Dictionary<string, Entry> ListFiles(string directory)
+    {
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var files = new Dictionary<string, Entry>(comparer);
+        var enumerable = new FileSystemEnumerable<Entry>(directory,
+            (ref FileSystemEntry e) => new Entry(e.ToFullPath(), e.FileName.ToString(), e.Length, e.Attributes, e.LastWriteTimeUtc.UtcDateTime),
+            new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.Directory })
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry e) => !e.IsDirectory,
+        };
+        foreach (var entry in enumerable) files[entry.Name] = entry;
+        return files;
+    }
+
+    private static List<ManagedDump> Scan(Dictionary<string, Entry> files, List<string> skipped)
     {
         var managed = new List<ManagedDump>();
-        foreach (var file in Directory.EnumerateFiles(directory))
+        foreach (var sidecar in files.Values)
         {
-            var name = Path.GetFileName(file);
-            var isSidecar = name.EndsWith(".dmp.json", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".dmp.enc.json", StringComparison.OrdinalIgnoreCase);
-            if (!isSidecar) continue;
+            var name = sidecar.Name;
+            if (!name.EndsWith(".dmp.json", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".dmp.enc.json", StringComparison.OrdinalIgnoreCase)) continue;
 
-            var dump = file[..^DumpFiles.SidecarSuffix.Length];
-            if (IsReparsePoint(file) || IsReparsePoint(dump))
+            var dumpName = name[..^DumpFiles.SidecarSuffix.Length];
+            var hasDump = files.TryGetValue(dumpName, out var dump);
+            if (sidecar.IsLink || (hasDump && dump.IsLink))
             {
                 skipped.Add($"{name}: symbolic links are never followed or removed.");
                 continue;
             }
-            if (!File.Exists(dump))
+            if (!hasDump)
             {
                 skipped.Add($"{name}: the dump it describes is missing.");
                 continue;
             }
 
-            var metadata = DumpFiles.TryReadMetadata(dump);
+            var metadata = sidecar.Length > DumpFiles.MaxMetadataBytes ? null : DumpFiles.TryReadMetadata(dump.Path);
             if (metadata is null)
             {
                 skipped.Add($"{name}: not valid ProcLens metadata, so the dump is not managed.");
                 continue;
             }
-            if (!string.Equals(Path.GetFileName(metadata.DumpFilePath), Path.GetFileName(dump), StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Path.GetFileName(metadata.DumpFilePath), dumpName, StringComparison.OrdinalIgnoreCase))
             {
                 skipped.Add($"{name}: its metadata describes a different file, so it is not managed.");
                 continue;
             }
 
-            managed.Add(new ManagedDump(dump, file, metadata, new FileInfo(dump).Length + new FileInfo(file).Length));
+            managed.Add(new ManagedDump(dump.Path, sidecar.Path, metadata, dump.Length + sidecar.Length));
         }
         return managed;
     }
 
-    private static IEnumerable<PlannedRemoval> FindAbandonedPlaintext(string directory, DateTimeOffset now, List<string> skipped)
+    private static IEnumerable<PlannedRemoval> FindAbandonedPlaintext(Dictionary<string, Entry> files, DateTimeOffset now, List<string> skipped)
     {
-        foreach (var file in Directory.EnumerateFiles(directory, "*.dmp.plain.tmp"))
+        foreach (var file in files.Values)
         {
-            var name = Path.GetFileName(file);
-            if (!TemporaryPlaintextName().IsMatch(name) || IsReparsePoint(file)) continue;
+            if (!file.Name.EndsWith(".dmp.plain.tmp", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!TemporaryPlaintextName().IsMatch(file.Name) || file.IsLink) continue;
 
-            var info = new FileInfo(file);
-            if (now - info.LastWriteTimeUtc < AbandonedAfter)
+            if (now - file.LastWriteUtc < AbandonedAfter)
             {
-                skipped.Add($"{name}: recent temporary file, possibly from a dump still in progress.");
+                skipped.Add($"{file.Name}: recent temporary file, possibly from a dump still in progress.");
                 continue;
             }
 
-            yield return new PlannedRemoval(file, null, "abandoned temporary plaintext from an interrupted dump", info.Length, null, false);
+            yield return new PlannedRemoval(file.Path, null, "abandoned temporary plaintext from an interrupted dump", file.Length, null, false);
         }
     }
 

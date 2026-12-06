@@ -93,7 +93,7 @@ public static class AuditChain
     }
 
     private static string Compute(AuditRecord unsealed) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(unsealed, Json))));
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(unsealed, Json)));
 
     public static AuditVerification Verify(IEnumerable<string> lines, string? anchor = null)
     {
