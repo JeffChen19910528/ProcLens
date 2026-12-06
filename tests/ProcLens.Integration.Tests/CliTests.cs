@@ -202,8 +202,9 @@ public class CliTests : CliTestBase
         {
             (await Run("dump", "create", "--pid", int.MaxValue.ToString(), "--output", dir)).Code.Should().Be(1);
             (await Run("dump", "create", "--pid", Environment.ProcessId.ToString(), "--output", dir)).Code.Should().Be(2, "ProcLens refuses to dump itself");
-            (await Run("dump", "create", "--pid", "4", "--output", dir)).Code.Should().Be(3, "the System process is not accessible");
             Directory.Exists(dir).Should().BeFalse("no request got far enough to need the directory");
+            // Last on purpose: an elevated user gets further with the System process and may create the directory first.
+            (await Run("dump", "create", "--pid", "4", "--output", dir)).Code.Should().Be(3, "the System process is not accessible");
         }
         finally
         {

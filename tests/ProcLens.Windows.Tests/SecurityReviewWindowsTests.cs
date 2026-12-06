@@ -37,7 +37,9 @@ public class SecurityReviewWindowsTests : IDisposable
         var own = Path.Combine(_dir, "policy.json");
         File.WriteAllText(own, "{}");
 
-        PolicyFileTrust.WhyUntrusted(own).Should().Contain("owned by");
+        // A standard user owns the file ("owned by ..."). An elevated user's files are owned by Administrators,
+        // which is trusted, but the user's own ACL entry still lets them modify it ("... can modify it").
+        PolicyFileTrust.WhyUntrusted(own).Should().MatchRegex("owned by|can modify it");
     }
 
     [SkippableOnNonWindows]
